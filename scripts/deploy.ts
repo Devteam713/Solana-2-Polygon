@@ -1,4 +1,16 @@
 import { ethers } from "hardhat";
+
+async function main() {
+  const [deployer] = await ethers.getSigners();
+  const bridge = "0xYourBridgeOperator"; // e.g. your redemption server wallet
+  const ERC20Migrated = await ethers.getContractFactory("ERC20Migrated");
+  const token = await ERC20Migrated.deploy("YourToken", "YTK", bridge);
+  await token.waitForDeployment();
+  console.log("Deployed:", await token.getAddress());
+}
+
+main().catch(console.error);
+import { ethers } from "hardhat";
 import * as dotenv from "dotenv";
 dotenv.config();
 
