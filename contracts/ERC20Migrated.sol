@@ -1,61 +1,59 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.19;
 
-import "@openzeppelin/contracts-upgradeable/token/ERC20/ERC20Upgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/token/ERC20/extensions/ERC20BurnableUpgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/security/PausableUpgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
+/**
+ * @title ERC20Migrated
+ * @notice ERC-20 token representing migrated SPL tokens on Polygon.
+ *         - Supports EIP-2612 (permit) for gasless approvals.
+ *         - Uses AccessControl for bridge/operator management.
+ *         - Mintable, burnable, pausable for migration control.
+ */
 
-contract ERC20MigratedUpgradeable is
-    ERC20Upgradeable,
-    ERC20BurnableUpgradeable,
-    PausableUpgradeable,
-    OwnableUpgradeable,
-    UUPSUpgradeable
-{
-    address public bridgeOperator;
+import "@openzeppelin/contracts/token/ERC20/extensions/ERC20Permit.sol";
+import "@openzeppelin/contracts/token/ERC20/extensions/ERC20Burnable.sol";
+import "@openzeppelin/contracts/security/Pausable.sol";
+import "@openzeppelin/contracts/access/AccessControl.sol";
 
-    event BridgeOperatorUpdated(address indexed oldOperator, address indexed newOperator);
+contract ERC20Migrated is ERC20Permit, ERC20Burnable, Pausable, AccessControl {
+    bytes32 public constant BRIDGE_ROLE = keccak256("BRIDGE_ROLE");
+    bytes32 public constant ADMIN_ROLE = keccak256("ADMIN_ROLE");
 
-    function initialize(
+    /**
+     * @param name_ token name
+     * @param symbol_ token symbol
+     * @param admin address that will hold ADMIN_ROLE
+     * @param bridgeOperator address that will hold BRIDGE_ROLE (mint authority)
+     */
+    constructor(
         string memory name_,
         string memory symbol_,
-        address initialBridgeOperator
-    ) public initializer {
-        __ERC20_init(name_, symbol_);
-        __Ownable_init();
-        __Pausable_init();
-        __UUPSUpgradeable_init();
-        require(initialBridgeOperator != address(0), "Invalid bridge operator");
-        bridgeOperator = initialBridgeOperator;
+        address admin,
+        address bridgeOperator
+    ) ERC20(name_, symbol_) ERC20Permit(name_) {
+        require(admin != address(0), "Invalid admin");
+        require(bridgeOperator != address(0), "Invalid bridge operator");
+
+        _grantRole(DEFAULT_ADMIN_ROLE, admin);
+        _grantRole(ADMIN_ROLE, admin);
+        _grantRole(BRIDGE_ROLE, bridgeOperator);
     }
 
-    modifier onlyBridge() {
-        require(msg.sender == bridgeOperator, "Not bridge operator");
-        _;
-    }
-
-    function setBridgeOperator(address newOperator) external onlyOwner {
-        require(newOperator != address(0), "Invalid operator");
-        emit BridgeOperatorUpdated(bridgeOperator, newOperator);
-        bridgeOperator = newOperator;
-    }
-
-    function mint(address to, uint256 amount) external onlyBridge whenNotPaused {
+    /// @notice Bridge can mint tokens during migration.
+    function mint(address to, uint256 amount) external onlyRole(BRIDGE_ROLE) whenNotPaused {
         _mint(to, amount);
     }
 
-    function pause() external onlyOwner {
+    /// @notice Admin can pause all transfers.
+    function pause() external onlyRole(ADMIN_ROLE) {
         _pause();
     }
 
-    function unpause() external onlyOwner {
+    /// @notice Admin can resume transfers.
+    function unpause() external onlyRole(ADMIN_ROLE) {
         _unpause();
     }
 
-    function _authorizeUpgrade(address newImplementation) internal override onlyOwner {}
-
+    /// @dev Enforces pause on transfers.
     function _beforeTokenTransfer(
         address from,
         address to,
