@@ -42,3 +42,23 @@ main().catch((e) => {
   console.error(e);
   process.exit(1);
 });
+// scripts/deploy.ts
+import { ethers } from "hardhat";
+
+async function main() {
+  const [deployer] = await ethers.getSigners();
+  const admin = deployer.address;
+  const bridgeOperator = "0xYourBridgeOperator"; // your redemption service wallet
+
+  const ERC20Migrated = await ethers.getContractFactory("ERC20Migrated");
+  const token = await ERC20Migrated.deploy(
+    "YourMigratedToken",
+    "YMT",
+    admin,
+    bridgeOperator
+  );
+  await token.waitForDeployment();
+  console.log("✅ ERC20Migrated deployed to:", await token.getAddress());
+}
+
+main().catch(console.error);
