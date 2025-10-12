@@ -1,64 +1,59 @@
 import { ethers } from "hardhat";
-
-async function main() {
-  const [deployer] = await ethers.getSigners();
-  const bridge = "0xYourBridgeOperator"; // e.g. your redemption server wallet
-  const ERC20Migrated = await ethers.getContractFactory("ERC20Migrated");
-  const token = await ERC20Migrated.deploy("YourToken", "YTK", bridge);
-  await token.waitForDeployment();
-  console.log("Deployed:", await token.getAddress());
-}
-
-main().catch(console.error);
-import { ethers } from "hardhat";
 import * as dotenv from "dotenv";
 dotenv.config();
 
-async function main() {
-  const name = process.env.MIGRATED_NAME || "MigratedToken";
-  const symbol = process.env.MIGRATED_SYMBOL || "MIG";
-  const migrationVault = process.env.MIGRATION_VAULT;
-  const ERC = await ethers.getContractFactory("ERC20Migrated");
-  const token = await ERC.deploy(name, symbol);
-  await token.deployed();
-  console.log("ERC20Migrated deployed to:", token.address);
-
-  if (migrationVault) {
-    const totalMint = process.env.INITIAL_MINT_AMOUNT || "0";
-    if (totalMint !== "0") {
-      const amt = ethers.parseUnits(totalMint, 18);
-      const tx = await token.mint(migrationVault, amt);
-      await tx.wait();
-      console.log("Minted", totalMint, "to vault", migrationVault);
-    } else {
-      console.log("No initial mint performed; keep token mintable.");
-    }
-  } else {
-    console.log("No MIGRATION_VAULT set; token is deployed but no initial mint.");
-  }
-}
-
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
-// scripts/deploy.ts
-import { ethers } from "hardhat";
+/**
+ * Deployment for ERC20Migrated (AccessControl + Permit version)
+ * Env vars:
+ * - MIGRATED_NAME
+ * - MIGRATED_SYMBOL
+ * - ADMIN_ADDRESS
+ * - BRIDGE_OPERATOR
+ * - INITIAL_MINT_AMOUNT (optional)
+ * - MIGRATION_VAULT (optional)
+ */
 
 async function main() {
   const [deployer] = await ethers.getSigners();
-  const admin = deployer.address;
-  const bridgeOperator = "0xYourBridgeOperator"; // your redemption service wallet
+
+  const name = process.env.MIGRATED_NAME || "MigratedToken";
+  const symbol = process.env.MIGRATED_SYMBOL || "MIG";
+  const admin = process.env.ADMIN_ADDRESS || deployer.address;
+  const bridgeOperator = process.env.BRIDGE_OPERATOR;
+
+  if (!bridgeOperator) {
+    throw new Error("❌ BRIDGE_OPERATOR missing in .env");
+  }
+
+  console.log("🚀 Deploying ERC20Migrated...");
+  console.log("Deployer:", deployer.address);
+  console.log("Admin:", admin);
+  console.log("Bridge Operator:", bridgeOperator);
 
   const ERC20Migrated = await ethers.getContractFactory("ERC20Migrated");
-  const token = await ERC20Migrated.deploy(
-    "YourMigratedToken",
-    "YMT",
-    admin,
-    bridgeOperator
-  );
+  const token = await ERC20Migrated.deploy(name, symbol, admin, bridgeOperator);
   await token.waitForDeployment();
-  console.log("✅ ERC20Migrated deployed to:", await token.getAddress());
+
+  const tokenAddress = await token.getAddress();
+  console.log("✅ ERC20Migrated deployed to:", tokenAddress);
+
+  // Optional initial mint
+  const vault = process.env.MIGRATION_VAULT;
+  const mintAmount = process.env.INITIAL_MINT_AMOUNT;
+  if (vault && mintAmount && mintAmount !== "0") {
+    console.log(`Minting ${mintAmount} tokens to vault ${vault}...`);
+    const tx = await token.connect(deployer).mint(
+      vault,
+      ethers.parseUnits(mintAmount, 18)
+    );
+    await tx.wait();
+    console.log(`✅ Minted ${mintAmount} ${symbol} to vault ${vault}`);
+  } else {
+    console.log("ℹ️ No initial mint configured.");
+  }
 }
 
-main().catch(console.error);
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
