@@ -1,0 +1,32 @@
+import { ethers } from "hardhat";
+import * as dotenv from "dotenv";
+dotenv.config();
+
+async function main() {
+  const name = process.env.MIGRATED_NAME || "MigratedToken";
+  const symbol = process.env.MIGRATED_SYMBOL || "MIG";
+  const migrationVault = process.env.MIGRATION_VAULT;
+  const ERC = await ethers.getContractFactory("ERC20Migrated");
+  const token = await ERC.deploy(name, symbol);
+  await token.deployed();
+  console.log("ERC20Migrated deployed to:", token.address);
+
+  if (migrationVault) {
+    const totalMint = process.env.INITIAL_MINT_AMOUNT || "0";
+    if (totalMint !== "0") {
+      const amt = ethers.parseUnits(totalMint, 18);
+      const tx = await token.mint(migrationVault, amt);
+      await tx.wait();
+      console.log("Minted", totalMint, "to vault", migrationVault);
+    } else {
+      console.log("No initial mint performed; keep token mintable.");
+    }
+  } else {
+    console.log("No MIGRATION_VAULT set; token is deployed but no initial mint.");
+  }
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
