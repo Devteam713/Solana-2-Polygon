@@ -1,6 +1,18 @@
-.env*
-.env.example
 .env
+.env.*
+!.env.example
+
+# Hardhat / build output
+artifacts/
+cache/
+typechain-types/
+
+# Redeem server runtime state (replay protection records)
+redeem-state.json
+processed_vaa.json
+
+# Snapshot output
+snapshots/
 
 # Logs
 logs

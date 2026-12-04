@@ -5,6 +5,8 @@
  * Usage: `SOLANA_RPC_URL=... SOLANA_MINT=... ts-node src/snapshotSolana.ts`
  */
 import { Connection, PublicKey } from "@solana/web3.js";
+
+const TOKEN_PROGRAM_ID = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 import * as fs from "fs";
 import * as path from "path";
 import { createObjectCsvWriter } from "csv-writer";
@@ -18,23 +20,26 @@ if (!MINT) throw new Error("SOLANA_MINT required in env");
 
 async function snapshot() {
   const conn = new Connection(RPC, "confirmed");
-  const mintPubkey = new PublicKey(MINT);
+  const mintPubkey = new PublicKey(MINT as string);
 
   console.log("Fetching token accounts for mint:", MINT);
-  const resp = await conn.getTokenAccountsByMint(mintPubkey, { commitment: "confirmed" });
-  console.log("Found accounts:", resp.value.length);
+  // SPL token accounts are 165 bytes with the mint at offset 0.
+  const accounts = await conn.getProgramAccounts(TOKEN_PROGRAM_ID, {
+    commitment: "confirmed",
+    filters: [
+      { dataSize: 165 },
+      { memcmp: { offset: 0, bytes: mintPubkey.toBase58() } },
+    ],
+  });
+  console.log("Found accounts:", accounts.length);
 
   const rows: Array<{ owner: string; amount_ui: string; amount_raw: string; account: string }> = [];
 
-  for (const acc of resp.value) {
+  for (const acc of accounts) {
     const pub = acc.pubkey.toBase58();
-    const parsed = acc.account.data;
-    // account.data is Buffer for non-parsed responses; the RPC returns encoded account with parsed info in `account.data.parsed`
-    // safest to call getParsedAccountInfo if needed for edge cases
     try {
-      // try to parse using getParsedAccountInfo for this account
       const parsedAcc = await conn.getParsedAccountInfo(acc.pubkey, "confirmed");
-      const info: any = parsedAcc.value?.data?.parsed?.info;
+      const info: any = (parsedAcc.value?.data as any)?.parsed?.info;
       if (!info) {
         console.warn("No parsed info for", pub);
         continue;

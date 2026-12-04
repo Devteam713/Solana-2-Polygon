@@ -1,67 +1,105 @@
 # Solana-2-Polygon
 
-Solana-2-Polygon is a command-line interface (CLI) tool designed to streamline the migration of tokens from the Solana blockchain to the Polygon network. The utility automates every step of the process—ensuring verification, transfer, and completion—leveraging advanced logic for a seamless cross-chain experience.
+Prototype tooling for migrating an SPL token from Solana to an ERC-20 token on
+Polygon. **Status: prototype / testnet only. This code has not had an external
+security audit and must not be used on mainnet until it does.**
 
-## Features
+There is no end-to-end CLI and no automated migration flow. The repository
+contains three separate components that an operator runs manually:
 
-- **End-to-End Token Migration**: Effortlessly transfer SPL tokens from Solana to Polygon as ERC-20 tokens.
-- **Automated Verification**: The CLI handles all verification steps for you, reducing manual intervention.
-- **Secure and Reliable**: Built with robust error handling and security best practices.
-- **User-Friendly Interface**: Clear prompts and concise feedback guide you through every step.
-- **AI-Powered Logic**: Intelligent automation enhances efficiency and minimizes errors.
+## Components
 
-## Prerequisites
+### 1. Holder snapshot — `src/snapshotSolana.ts`
 
-- [Node.js](https://nodejs.org/) (version 16 or later recommended)
-- Valid wallet credentials for both Solana and Polygon
-- Sufficient balance to cover network fees on both blockchains
-
-## Installation
+Exports a CSV/JSON list of SPL token holders for a given mint from a Solana
+RPC endpoint. Read-only; it never signs or sends transactions.
 
 ```bash
-git clone https://github.com/Devteam713/Solana-2-Polygon.git
-cd Solana-2-Polygon
+SOLANA_RPC_URL=... SOLANA_MINT=... npm run snapshot
+```
+
+### 2. Migrated token deploy — `contracts/ERC20Migrated.sol`, `scripts/deploy.ts`
+
+`ERC20Migrated` is an ERC-20 with EIP-2612 permit, AccessControl roles,
+pausing, burning, configurable decimals (to match the SPL source token), and
+an immutable supply cap. Only `BRIDGE_ROLE` can mint, and only up to the cap.
+
+`scripts/deploy.ts` deploys it with Hardhat. The optional initial mint runs
+only when the deployer is also the bridge operator (only `BRIDGE_ROLE` can
+mint); otherwise the script stops before deploying with a clear error.
+
+### 3. Redeem server — `src/redeemServer.ts`
+
+An Express server exposing `POST /redeem { vaa }`. For each request it:
+
+1. Verifies the Wormhole VAA **on-chain** through the Wormhole core bridge
+   contract's `parseAndVerifyVM`. Unverified bytes are never minted from.
+2. Requires `emitterChainId` = Solana (1) and an emitter address from the
+   `ALLOWED_EMITTERS` allowlist.
+3. Parses recipient + amount from the verified payload only (exactly
+   52 bytes: 20-byte recipient, 32-byte big-endian amount), rejecting zero
+   recipients, zero amounts, and amounts above `MAX_MINT_AMOUNT`.
+4. Mints with a dedicated operator key holding `BRIDGE_ROLE`.
+
+Replay protection is crash-safe: an intent record is persisted atomically
+before minting, the transaction hash right after broadcast, and completion
+after confirmation. Any ambiguous state fails closed for manual
+reconciliation instead of risking a double mint.
+
+### `contracts/Porkelon.sol`
+
+A separate PORK token contract (staking, QuickSwap V3 liquidity, bridge
+mint/airdrop). Bridge mints require ECDSA signatures from Gnosis Safe owners
+meeting the Safe threshold, bound to the exact mint parameters and nonce.
+Liquidity adds take a slippage tolerance in basis points and enforce nonzero
+minimum amounts.
+
+## Security model as implemented
+
+- Mint authority is role-gated on-chain (`BRIDGE_ROLE` / `MINTER_ROLE`) and
+  bounded by the ERC20Migrated supply cap and the redeem server's
+  `MAX_MINT_AMOUNT`.
+- VAA authenticity comes from the Wormhole core bridge contract's guardian
+  verification, not from trusting the request body.
+- Emitter allowlisting and payload binding prevent cross-program and
+  cross-operation replay.
+- No component asks for or handles a Solana private key. Keys are read from
+  environment variables only; never commit `.env`.
+
+## Setup
+
+```bash
 npm install
+cp .env.example .env   # fill in; never commit .env
+npm run compile
+npm test
+npm run build          # TypeScript check/build
 ```
 
-## Usage
+## Environment variables
 
-```bash
-node index.js
-```
+See `.env.example`. Highlights:
 
-You will be prompted to enter:
+| Variable | Used by | Notes |
+| --- | --- | --- |
+| `SOLANA_RPC_URL`, `SOLANA_MINT` | snapshot | Read-only RPC access |
+| `PRIVATE_KEY` | deploy, redeem server | Operator key; use a dedicated wallet |
+| `BRIDGE_OPERATOR` | deploy | Holds `BRIDGE_ROLE` (only minter) |
+| `SUPPLY_CAP`, `TOKEN_DECIMALS` | deploy | Whole-token cap; decimals must match the SPL source |
+| `MIGRATED_TOKEN_ADDRESS` | redeem server | Deployed ERC20Migrated address |
+| `WORMHOLE_CORE_BRIDGE_ADDRESS` | redeem server | Wormhole core bridge on the target network |
+| `ALLOWED_EMITTERS` | redeem server | Comma-separated bytes32 emitter allowlist |
+| `MAX_MINT_AMOUNT` | redeem server | Per-redemption cap in base units |
 
-- Your Solana wallet address and private key
-- The SPL token contract address to migrate
-- Your Polygon wallet address
-- Any additional parameters required for migration
+## Limitations
 
-The CLI will guide you through the migration process, providing real-time status updates.
-
-## Security
-
-- **Never share your private keys**. Only use this CLI in secure environments.
-- Private keys are handled in-memory and never stored.
-- All interactions are secured using industry-standard libraries and best practices.
-
-## Troubleshooting
-
-If you encounter any issues:
-
-1. Ensure your wallet addresses and private keys are correct.
-2. Confirm you have sufficient balances on both blockchains.
-3. Check your network connection.
-4. Review the CLI output for error messages; most issues are explained with actionable feedback.
+- Prototype: no external audit, no mainnet readiness claim.
+- The redeem server is a single process with file-backed replay state; it is
+  not horizontally scalable and its operator key is a hot wallet.
+- Payload format (52 bytes) is defined by this repo; the Solana-side emitter
+  program must produce exactly that format.
+- Always test on testnets with small amounts first.
 
 ## License
 
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
-
-## Contributing
-
-Contributions are welcome! Please open an issue or submit a pull request with your improvements or bug fixes.
-
----
-
-*Disclaimer: This software is provided as-is. Always test migrations with small amounts before proceeding with significant transfers.*
+MIT. See `LICENSE`. This software is provided as-is.

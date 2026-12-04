@@ -7,6 +7,14 @@ import "@openzeppelin/contracts/token/ERC20/extensions/ERC20Permit.sol";
 import "@openzeppelin/contracts/access/AccessControl.sol";
 import "@openzeppelin/contracts/security/Pausable.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+
+/// @notice Minimal Gnosis Safe interface used to verify bridge signatures
+/// against the Safe's owner set and threshold.
+interface ISafe {
+    function isOwner(address owner) external view returns (bool);
+    function getThreshold() external view returns (uint256);
+}
 
 // Uniswap V3 (QuickSwap on Polygon) interfaces
 interface IUniswapV3Factory {
@@ -95,16 +103,13 @@ contract Porkelon is ERC20, ERC20Burnable, ERC20Permit, AccessControl, Pausable 
         address _multisig,
         string memory _metadataURI
     ) ERC20("Porkelon Token", "PORK") ERC20Permit("Porkelon Token") {
+        require(_multisig != address(0), "Invalid multisig");
         multisig = _multisig;
         metadataURI = _metadataURI;
         _grantRole(DEFAULT_ADMIN_ROLE, _multisig);
         _grantRole(MINTER_ROLE, _multisig);
         _grantRole(PAUSER_ROLE, _multisig);
         lastUpdateTime = block.timestamp;
-
-        // Pre-approve Position Manager for PORK and WMATIC (max approval)
-        IERC20(address(this)).approve(NONFUNGIBLE_POSITION_MANAGER, type(uint256).max);
-        IERC20(WMATIC).approve(NONFUNGIBLE_POSITION_MANAGER, type(uint256).max);
     }
 
     // --- Staking Functions (Unchanged) ---
@@ -203,15 +208,26 @@ contract Porkelon is ERC20, ERC20Burnable, ERC20Permit, AccessControl, Pausable 
         return pool;
     }
 
+    /// @notice Minimum acceptable amount after applying a slippage tolerance.
+    /// @param desired The desired amount.
+    /// @param slippageBps Tolerance in basis points; must be < 10000 so the
+    /// minimum stays nonzero for any nonzero desired amount.
+    function slippageMin(uint256 desired, uint256 slippageBps) public pure returns (uint256) {
+        require(slippageBps < 10000, "Slippage tolerance too high");
+        return (desired * (10000 - slippageBps)) / 10000;
+    }
+
     // Add liquidity to PORK/WMATIC pool
     function addLiquidity(
         uint256 amountPORKDesired,
         uint256 amountMATICDesired,
         int24 tickLower,
         int24 tickUpper,
-        uint256 deadline
+        uint256 deadline,
+        uint256 slippageBps
     ) external payable onlyRole(DEFAULT_ADMIN_ROLE) whenNotPaused {
         require(liquidityPool != address(0), "Pool not created");
+        require(amountPORKDesired > 0 && amountMATICDesired > 0, "Amounts must be > 0");
         require(msg.value >= amountMATICDesired, "Insufficient MATIC sent");
 
         // Wrap MATIC to WMATIC
@@ -228,11 +244,21 @@ contract Porkelon is ERC20, ERC20Burnable, ERC20Permit, AccessControl, Pausable 
             tickUpper: tickUpper,
             amount0Desired: isPORKToken0 ? amountPORKDesired : amountMATICDesired,
             amount1Desired: isPORKToken0 ? amountMATICDesired : amountPORKDesired,
-            amount0Min: 0, // Remove min amounts for simplicity (rely on deadline)
-            amount1Min: 0,
+            amount0Min: slippageMin(
+                isPORKToken0 ? amountPORKDesired : amountMATICDesired,
+                slippageBps
+            ),
+            amount1Min: slippageMin(
+                isPORKToken0 ? amountMATICDesired : amountPORKDesired,
+                slippageBps
+            ),
             recipient: address(this), // Contract holds LP NFT
             deadline: deadline
         });
+
+        // Approve exact amounts for this mint only (no standing max approvals).
+        IERC20(address(this)).approve(NONFUNGIBLE_POSITION_MANAGER, amountPORKDesired);
+        IERC20(WMATIC).approve(NONFUNGIBLE_POSITION_MANAGER, amountMATICDesired);
 
         // Mint liquidity position
         (uint256 tokenId, uint128 liquidity, , ) = INonfungiblePositionManager(NONFUNGIBLE_POSITION_MANAGER).mint(params);
@@ -261,6 +287,12 @@ contract Porkelon is ERC20, ERC20Burnable, ERC20Permit, AccessControl, Pausable 
         bytes32 nonce
     ) external onlyRole(MINTER_ROLE) whenNotPaused {
         require(!usedNonces[nonce], "Nonce already used");
+        // Bind the signed payload to this exact mint so signatures cannot be
+        // replayed for a different recipient, amount, or nonce.
+        require(
+            payloadHash == keccak256(abi.encode(to, amount, nonce)),
+            "Payload hash mismatch"
+        );
         usedNonces[nonce] = true;
         require(verifySignatures(payloadHash, signatures), "Invalid signatures");
         _mint(to, amount);
@@ -275,6 +307,10 @@ contract Porkelon is ERC20, ERC20Burnable, ERC20Permit, AccessControl, Pausable 
     ) external onlyRole(MINTER_ROLE) whenNotPaused {
         require(recipients.length == amounts.length, "Array length mismatch");
         require(!usedNonces[nonce], "Nonce already used");
+        require(
+            payloadHash == keccak256(abi.encode(recipients, amounts, nonce)),
+            "Payload hash mismatch"
+        );
         usedNonces[nonce] = true;
         require(verifySignatures(payloadHash, signatures), "Invalid signatures");
         for (uint256 i = 0; i < recipients.length; i++) {
@@ -299,8 +335,33 @@ contract Porkelon is ERC20, ERC20Burnable, ERC20Permit, AccessControl, Pausable 
         emit MetadataUpdated(uri);
     }
 
+    /// @notice Verify ECDSA signatures against the Gnosis Safe multisig.
+    /// Signers sign the EIP-191 hash of
+    /// keccak256(abi.encodePacked(address(this), block.chainid, payloadHash)),
+    /// which binds signatures to this contract and chain. Signatures must be
+    /// ordered by strictly increasing signer address (Safe convention), each
+    /// signer must be a Safe owner, and at least the Safe threshold of valid
+    /// signatures is required.
     function verifySignatures(bytes32 payloadHash, bytes[] calldata signatures) private view returns (bool) {
-        return signatures.length >= 2; // Replace with actual Gnosis Safe verification
+        uint256 threshold = ISafe(multisig).getThreshold();
+        if (threshold == 0 || signatures.length < threshold) return false;
+
+        bytes32 digest = ECDSA.toEthSignedMessageHash(
+            keccak256(abi.encodePacked(address(this), block.chainid, payloadHash))
+        );
+
+        address lastSigner = address(0);
+        uint256 valid = 0;
+        for (uint256 i = 0; i < signatures.length; i++) {
+            if (signatures[i].length != 65) return false;
+            (address signer, ECDSA.RecoverError err) = ECDSA.tryRecover(digest, signatures[i]);
+            if (err != ECDSA.RecoverError.NoError) return false;
+            if (signer <= lastSigner) return false; // unordered or duplicate signer
+            if (!ISafe(multisig).isOwner(signer)) return false;
+            lastSigner = signer;
+            valid++;
+        }
+        return valid >= threshold;
     }
 
     receive() external payable {}
